@@ -1,4 +1,3 @@
-// src/orders/orders.service.ts
 import {
   BadRequestException,
   ForbiddenException,
@@ -35,6 +34,25 @@ export class OrderService {
     private readonly socketGateway: SocketGateway,
   ) {}
 
+  private attachPaymentProof<T extends { payment?: any }>(order: T) {
+    const payment = order?.payment ?? null;
+    const paymentProofUrl: string | null = payment?.paymentProofUrl ?? null;
+
+    return {
+      ...order,
+      paymentProofUrl,
+      paymentProof: payment
+        ? {
+            url: paymentProofUrl,
+            transactionRef: payment.transactionRef ?? null,
+            provider: payment.provider ?? null,
+            status: payment.status ?? null,
+            amount: payment.amount ?? null,
+          }
+        : null,
+    };
+  }
+
   private async safeSendOrderEmail(
     sendFn: () => Promise<EmailDispatchResult>,
     contextLabel: string,
@@ -45,6 +63,73 @@ export class OrderService {
       this.logger.error(`Failed to send order email (${contextLabel}):`, error);
       return { success: false, messageId: null, reason: 'SMTP dispatch error' };
     }
+  }
+
+  private emitOrderSocketEvent(
+    event: string,
+    payload: Record<string, any>,
+    vendorIds: string[],
+    userId?: string | null,
+  ) {
+    const uniqueVendorIds = Array.from(new Set(vendorIds.filter(Boolean)));
+    const gateway: any = this.socketGateway;
+
+    if (typeof gateway.emitToRoom === 'function') {
+      uniqueVendorIds.forEach((vendorId) => {
+        gateway.emitToRoom(`vendor:${vendorId}`, event, payload);
+      });
+      if (userId) {
+        gateway.emitToRoom(`user:${userId}`, event, payload);
+      }
+      return;
+    }
+
+    gateway.emitToAll(event, {
+      ...payload,
+      targetVendorIds: uniqueVendorIds,
+      targetUserId: userId ?? null,
+    });
+  }
+
+  private async notifyVendorsForOrder(
+    vendorIds: string[],
+    buildMessage: (vendor: {
+      id: string;
+      storeName: string;
+      email: string;
+    }) => { subject: string; html: string },
+    contextLabel: string,
+  ) {
+    const uniqueVendorIds = Array.from(new Set(vendorIds.filter(Boolean)));
+    if (uniqueVendorIds.length === 0) return;
+
+    const vendors = await this.prisma.vendor.findMany({
+      where: { id: { in: uniqueVendorIds } },
+      include: {
+        user: { select: { email: true, name: true } },
+        settings: { select: { supportEmail: true, emailAlerts: true } },
+      },
+    });
+
+    await Promise.all(
+      vendors.map(async (vendor) => {
+        if (vendor.settings?.emailAlerts === false) return;
+        const recipientEmail =
+          vendor.settings?.supportEmail || vendor.user?.email;
+        if (!recipientEmail) return;
+
+        const { subject, html } = buildMessage({
+          id: vendor.id,
+          storeName: vendor.storeName,
+          email: recipientEmail,
+        });
+
+        await this.safeSendOrderEmail(
+          () => this.emailService.sendMail(recipientEmail, subject, html),
+          `${contextLabel} (vendor ${vendor.storeName})`,
+        );
+      }),
+    );
   }
 
   // ==========================================
@@ -166,13 +251,16 @@ export class OrderService {
           },
         },
         include: {
-          items: { include: { product: true } },
+          items: { include: { product: true, vendor: true } },
           fulfillments: true,
           payment: true,
           user: true,
         },
       });
     });
+
+    const shapedOrder = this.attachPaymentProof(createdOrder);
+    const vendorIds = (createdOrder.items || []).map((item: any) => item.vendorId);
 
     const customerEmail = createdOrder.email || createdOrder.user?.email;
     const customerName = createdOrder.user?.name || 'Valued Customer';
@@ -199,8 +287,39 @@ export class OrderService {
         )
       : { success: false, messageId: null, reason: 'No customer email' };
 
+    await this.notifyVendorsForOrder(
+      vendorIds,
+      (vendor) => ({
+        subject: `New Order ${createdOrder.orderNumber} for ${vendor.storeName}`,
+        html: `<h3>Hello ${vendor.storeName},</h3>
+               <p>A new order (<strong>${createdOrder.orderNumber}</strong>) has been placed by <strong>${customerName}</strong>.</p>
+               <p><strong>Total Order Amount:</strong> ${Number(createdOrder.totalAmount).toLocaleString()} RWF</p>
+               <p><strong>Payment Status:</strong> ${createdOrder.paymentStatus}</p>
+               ${
+                 cleanProofUrl
+                   ? `<p><strong>Payment Proof:</strong> <a href="${cleanProofUrl}">View uploaded proof</a></p>`
+                   : ''
+               }`,
+      }),
+      `order ${createdOrder.orderNumber} creation`,
+    );
+
+    this.emitOrderSocketEvent(
+      'order:created',
+      {
+        orderId: createdOrder.id,
+        orderNumber: createdOrder.orderNumber,
+        status: createdOrder.status,
+        paymentStatus: createdOrder.paymentStatus,
+        paymentProofUrl: shapedOrder.paymentProofUrl,
+        totalAmount: Number(createdOrder.totalAmount),
+      },
+      vendorIds,
+      createdOrder.userId,
+    );
+
     return {
-      ...createdOrder,
+      ...shapedOrder,
       emailNotification,
     };
   }
@@ -217,7 +336,7 @@ export class OrderService {
 
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
-      include: { payment: true, user: true },
+      include: { payment: true, user: true, items: true },
     });
 
     if (!order) {
@@ -225,18 +344,6 @@ export class OrderService {
     }
 
     const updatedOrder = await this.prisma.$transaction(async (tx) => {
-      const nextOrder = await tx.order.update({
-        where: { id: orderId },
-        data: {
-          paymentStatus: PaymentStatus.PENDING,
-        },
-        include: {
-          items: { include: { product: true } },
-          payment: true,
-          user: true,
-        },
-      });
-
       if (order.payment) {
         await tx.payment.update({
           where: { id: order.payment.id },
@@ -248,9 +355,21 @@ export class OrderService {
         });
       }
 
-      return nextOrder;
+      return tx.order.update({
+        where: { id: orderId },
+        data: {
+          paymentStatus: PaymentStatus.PENDING,
+        },
+        include: {
+          items: { include: { product: true, vendor: true } },
+          payment: true,
+          user: true,
+        },
+      });
     });
 
+    const shapedOrder = this.attachPaymentProof(updatedOrder);
+    const vendorIds = (updatedOrder.items || []).map((item: any) => item.vendorId);
     const customerEmail = updatedOrder.email || updatedOrder.user?.email;
     const customerName = updatedOrder.user?.name || 'Valued Customer';
 
@@ -268,55 +387,84 @@ export class OrderService {
         )
       : { success: false, messageId: null, reason: 'No customer email' };
 
+    await this.notifyVendorsForOrder(
+      vendorIds,
+      (vendor) => ({
+        subject: `Payment Proof Submitted for Order ${updatedOrder.orderNumber}`,
+        html: `<h3>Hello ${vendor.storeName},</h3>
+               <p>Customer <strong>${customerName}</strong> uploaded payment proof for order <strong>${updatedOrder.orderNumber}</strong>.</p>
+               <p><a href="${cleanProofUrl}">Review Payment Proof</a></p>`,
+      }),
+      `order ${updatedOrder.orderNumber} payment proof`,
+    );
+
+    this.emitOrderSocketEvent(
+      'order:payment-proof-submitted',
+      {
+        orderId: updatedOrder.id,
+        orderNumber: updatedOrder.orderNumber,
+        paymentStatus: updatedOrder.paymentStatus,
+        paymentProofUrl: shapedOrder.paymentProofUrl,
+      },
+      vendorIds,
+      updatedOrder.userId,
+    );
+
     return {
       success: true,
       message:
         'Payment proof uploaded successfully. Status is now pending admin verification.',
-      order: updatedOrder,
+      order: shapedOrder,
+      paymentProofUrl: shapedOrder.paymentProofUrl,
+      paymentProof: shapedOrder.paymentProof,
       emailNotification,
     };
   }
 
   async getOrdersByUser(userId: string) {
-    return this.prisma.order.findMany({
+    const orders = await this.prisma.order.findMany({
       where: { userId },
       include: {
-        items: { include: { product: true } },
+        items: { include: { product: true, vendor: true } },
         payment: true,
       },
       orderBy: { createdAt: 'desc' },
     });
+
+    return orders.map((order) => this.attachPaymentProof(order));
   }
 
-async getVendorIdByUserId(userId: string) {
-  const vendor = await this.prisma.vendor.findUnique({
-    where: { userId },
-    select: { id: true },
-  });
-  return vendor ? vendor.id : null;
-}
+  async getVendorIdByUserId(userId: string) {
+    const vendor = await this.prisma.vendor.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+    return vendor ? vendor.id : null;
+  }
 
   async getOrdersForVendor(vendorId?: string) {
     return this.findVendorOrders(vendorId);
   }
 
   async getAllOrders(status?: string) {
-    return this.prisma.order.findMany({
+    const orders = await this.prisma.order.findMany({
       where: status ? { status: status as OrderStatus } : undefined,
       include: {
-        items: { include: { product: true } },
+        items: { include: { product: true, vendor: true } },
         payment: true,
         user: true,
       },
       orderBy: { createdAt: 'desc' },
     });
+
+    return orders.map((order) => this.attachPaymentProof(order));
   }
 
   async getOne(id: string) {
     const order = await this.prisma.order.findUnique({
       where: { id },
       include: {
-        items: { include: { product: true } },
+        items: { include: { product: true, vendor: true } },
         payment: true,
         user: true,
       },
@@ -325,13 +473,14 @@ async getVendorIdByUserId(userId: string) {
     if (!order) {
       throw new NotFoundException('Order record not found.');
     }
-    return order;
+
+    return this.attachPaymentProof(order);
   }
 
   async updatePaymentStatus(id: string, paymentStatus: PaymentStatus) {
     const existingOrder = await this.prisma.order.findUnique({
       where: { id },
-      include: { user: true, payment: true },
+      include: { user: true, payment: true, items: true },
     });
 
     if (!existingOrder) {
@@ -349,10 +498,16 @@ async getVendorIdByUserId(userId: string) {
       return tx.order.update({
         where: { id },
         data: { paymentStatus },
-        include: { user: true, payment: true },
+        include: {
+          user: true,
+          payment: true,
+          items: { include: { product: true, vendor: true } },
+        },
       });
     });
 
+    const shapedOrder = this.attachPaymentProof(updatedOrder);
+    const vendorIds = (updatedOrder.items || []).map((item: any) => item.vendorId);
     const customerEmail = updatedOrder.email || updatedOrder.user?.email;
     const customerName = updatedOrder.user?.name || 'Valued Customer';
     const statusChanged = existingOrder.paymentStatus !== paymentStatus;
@@ -375,8 +530,37 @@ async getVendorIdByUserId(userId: string) {
             reason: statusChanged ? 'No customer email' : 'Payment status unchanged',
           };
 
+    if (statusChanged) {
+      await this.notifyVendorsForOrder(
+        vendorIds,
+        (vendor) => ({
+          subject: `Payment Status Updated: Order ${updatedOrder.orderNumber} → ${paymentStatus}`,
+          html: `<h3>Hello ${vendor.storeName},</h3>
+                 <p>Payment status for order <strong>${updatedOrder.orderNumber}</strong> is now <strong>${paymentStatus}</strong>.</p>
+                 ${
+                   shapedOrder.paymentProofUrl
+                     ? `<p><a href="${shapedOrder.paymentProofUrl}">View Payment Proof</a></p>`
+                     : ''
+                 }`,
+        }),
+        `order ${updatedOrder.orderNumber} payment ${paymentStatus}`,
+      );
+
+      this.emitOrderSocketEvent(
+        'order:payment-updated',
+        {
+          orderId: updatedOrder.id,
+          orderNumber: updatedOrder.orderNumber,
+          paymentStatus: updatedOrder.paymentStatus,
+          paymentProofUrl: shapedOrder.paymentProofUrl,
+        },
+        vendorIds,
+        updatedOrder.userId,
+      );
+    }
+
     return {
-      ...updatedOrder,
+      ...shapedOrder,
       emailNotification,
     };
   }
@@ -384,7 +568,7 @@ async getVendorIdByUserId(userId: string) {
   async updateStatus(orderId: string, status: OrderStatus) {
     const existingOrder = await this.prisma.order.findUnique({
       where: { id: orderId },
-      include: { user: true },
+      include: { user: true, items: true },
     });
 
     if (!existingOrder) {
@@ -394,7 +578,11 @@ async getVendorIdByUserId(userId: string) {
     const updatedOrder = await this.prisma.order.update({
       where: { id: orderId },
       data: { status },
-      include: { items: true, payment: true, user: true },
+      include: {
+        items: { include: { product: true, vendor: true } },
+        payment: true,
+        user: true,
+      },
     });
 
     await this.prisma.orderItem.updateMany({
@@ -409,6 +597,8 @@ async getVendorIdByUserId(userId: string) {
       },
     });
 
+    const shapedOrder = this.attachPaymentProof(updatedOrder);
+    const vendorIds = (updatedOrder.items || []).map((item: any) => item.vendorId);
     const recipientEmail = updatedOrder.email || updatedOrder.user?.email;
     const recipientName = updatedOrder.user?.name || 'Valued Customer';
     const statusChanged = existingOrder.status !== status;
@@ -432,8 +622,33 @@ async getVendorIdByUserId(userId: string) {
             reason: statusChanged ? 'No customer email' : 'Order status unchanged',
           };
 
+    if (statusChanged) {
+      await this.notifyVendorsForOrder(
+        vendorIds,
+        (vendor) => ({
+          subject: `Order ${updatedOrder.orderNumber} Status → ${status}`,
+          html: `<h3>Hello ${vendor.storeName},</h3>
+                 <p>Order <strong>${updatedOrder.orderNumber}</strong> fulfillment status has been updated to <strong>${status}</strong>.</p>`,
+        }),
+        `order ${updatedOrder.orderNumber} status ${status}`,
+      );
+
+      this.emitOrderSocketEvent(
+        'order:status-updated',
+        {
+          orderId: updatedOrder.id,
+          orderNumber: updatedOrder.orderNumber,
+          status: updatedOrder.status,
+          paymentStatus: updatedOrder.paymentStatus,
+          paymentProofUrl: shapedOrder.paymentProofUrl,
+        },
+        vendorIds,
+        updatedOrder.userId,
+      );
+    }
+
     return {
-      ...updatedOrder,
+      ...shapedOrder,
       emailNotification,
     };
   }
@@ -630,6 +845,7 @@ async getVendorIdByUserId(userId: string) {
       where: { id: orderId },
       include: {
         user: true,
+        payment: true,
         items: {
           include: { product: true },
         },
@@ -656,12 +872,27 @@ async getVendorIdByUserId(userId: string) {
       );
     }
 
-    const updatedOrder = await this.prisma.order.update({
-      where: { id: orderId },
-      data: { paymentStatus: PaymentStatus.SUCCESS },
-      include: { user: true },
+    const updatedOrder = await this.prisma.$transaction(async (tx) => {
+      if (order.payment) {
+        await tx.payment.update({
+          where: { id: order.payment.id },
+          data: { status: PaymentStatus.SUCCESS },
+        });
+      }
+
+      return tx.order.update({
+        where: { id: orderId },
+        data: { paymentStatus: PaymentStatus.SUCCESS },
+        include: {
+          user: true,
+          payment: true,
+          items: { include: { product: true, vendor: true } },
+        },
+      });
     });
 
+    const shapedOrder = this.attachPaymentProof(updatedOrder);
+    const vendorIds = (updatedOrder.items || []).map((item: any) => item.vendorId);
     const customerEmail = updatedOrder.email || updatedOrder.user?.email;
     const customerName = updatedOrder.user?.name || 'Valued Customer';
     const wasNotPaid = order.paymentStatus !== PaymentStatus.SUCCESS;
@@ -685,11 +916,37 @@ async getVendorIdByUserId(userId: string) {
             reason: wasNotPaid ? 'No customer email' : 'Already marked paid',
           };
 
+    if (wasNotPaid) {
+      await this.notifyVendorsForOrder(
+        vendorIds,
+        (vendor) => ({
+          subject: `COD Payment Confirmed: Order ${updatedOrder.orderNumber}`,
+          html: `<h3>Hello ${vendor.storeName},</h3>
+                 <p>Cash on Delivery payment for order <strong>${updatedOrder.orderNumber}</strong> has been marked as <strong>SUCCESS</strong>.</p>`,
+        }),
+        `COD order ${updatedOrder.orderNumber} paid`,
+      );
+
+      this.emitOrderSocketEvent(
+        'order:payment-updated',
+        {
+          orderId: updatedOrder.id,
+          orderNumber: updatedOrder.orderNumber,
+          paymentStatus: updatedOrder.paymentStatus,
+          paymentProofUrl: shapedOrder.paymentProofUrl,
+        },
+        vendorIds,
+        updatedOrder.userId,
+      );
+    }
+
     return {
       success: true,
       message:
         'Cash payment successfully registered and added to financial ledger.',
-      order: updatedOrder,
+      order: shapedOrder,
+      paymentProofUrl: shapedOrder.paymentProofUrl,
+      paymentProof: shapedOrder.paymentProof,
       emailNotification,
     };
   }
@@ -822,7 +1079,7 @@ async getVendorIdByUserId(userId: string) {
     const resolvedVendor = vendorId ? await this.getVendorById(vendorId) : null;
     const targetVendorId = resolvedVendor?.id;
 
-    return this.prisma.order
+    const orders = await this.prisma.order
       .findMany({
         ...(targetVendorId && {
           where: {
@@ -839,10 +1096,13 @@ async getVendorIdByUserId(userId: string) {
             include: { product: true, vendor: true },
           },
           payment: true,
+          user: true,
         },
         orderBy: { createdAt: 'desc' },
       })
       .catch(() => []);
+
+    return orders.map((order) => this.attachPaymentProof(order));
   }
 
   async getSettings(userId: string) {
